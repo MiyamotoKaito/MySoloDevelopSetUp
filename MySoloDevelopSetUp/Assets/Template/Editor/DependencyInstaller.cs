@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using UnityEditor;
 using UnityEditor.PackageManager;
 using UnityEditor.PackageManager.Requests;
@@ -11,9 +12,9 @@ namespace Template.Editor
 {
     /// <summary>
     /// Template パッケージの依存関係をインストールするための拡張クラス。
-    /// 
+    ///
     /// 実行タイミング：
-    /// ー　エディタ起動後の遅延コールで1セッション1回だけ実行される。
+    /// ー　エディタ起動後の遅延コールで1セッション1回だけ実行される（未導入の依存だけを追加する）。
     /// ー　Toolsメニューから手動実行可能。
     /// </summary>
     [InitializeOnLoad]
@@ -23,6 +24,8 @@ namespace Template.Editor
         private const string PACKAGE_NAME = "template";
         /// <summary>同一セッション内での多重実行を防ぐためのキー</summary>
         private const string SESSION_KEY = "TemplateDependencyInstalled";
+        /// <summary>プロジェクト側の manifest.json</summary>
+        private const string PROJECT_MANIFEST = "Packages/manifest.json";
 
         /// <summary>
         /// 静的コンストラクタ。
@@ -32,6 +35,7 @@ namespace Template.Editor
         {
             EditorApplication.delayCall += InstallOnLoad;
         }
+
         /// <summary>
         /// 手動実行用のメニューアイテム。
         /// Tools/Install Template Dependencies メニューから呼び出され、依存関係のインストール処理を実行する。
@@ -41,6 +45,7 @@ namespace Template.Editor
         {
             InstallDependencies(showLogs: true);
         }
+
         /// <summary>
         /// エディタ起動時の自動実行
         /// 1セッション内で一度だけ、依存関係のインストール処理を実行する。
@@ -51,41 +56,78 @@ namespace Template.Editor
                 return;
 
             SessionState.SetBool(SESSION_KEY, true);
-
+            InstallDependencies(showLogs: false);
         }
+
         /// <summary>
-        /// Templateのmanifest.jsonから依存関係を読み込み、必要なパッケージをインストールする処理。
-        /// semver は "package@version"、Git URL は URL をそのまま Client.Add へ渡す
+        /// Templateのmanifest.jsonから依存関係を読み込み、プロジェクトに未導入のパッケージだけをインストールする処理。
+        /// semver は "package@version"、Git URL は URL をそのまま渡す。
+        /// 複数の依存はまとめて1回の解決で追加する。
         /// </summary>
-        /// <param name="showLogs">true の場合、各依存の完了ログ/警告を出力する。</param>
+        /// <param name="showLogs">true の場合、結果のログ/警告を出力する。</param>
         private static void InstallDependencies(bool showLogs)
         {
-            string path = Path.GetFullPath($"Packages/{PACKAGE_NAME}/manifest.json");
-            if (!File.Exists(path)) return;
-
-            foreach (var dep in ReadDependencies(path))
+            string path = FindTemplateManifestPath();
+            if (path == null)
             {
-                // Git URL の場合は URL 文字列そのまま、通常依存は package@version 形式で追加。
-                AddRequest request = Client.Add(dep.Value.StartsWith("htpps", StringComparison.OrdinalIgnoreCase)
-                                                ? dep.Value
-                                                : $"{dep.Key}@{dep.Value}");
-
                 if (showLogs)
-                {
-                    // 非同期 AddRequest の完了時に結果をログ出力する。
-                    WatchRequest(dep.Key, request);
-                }
+                    Debug.LogWarning($"[Template] {PACKAGE_NAME} の manifest.json が見つかりません。");
+                return;
             }
+
+            var installed = File.Exists(PROJECT_MANIFEST)
+                ? ReadDependencies(Path.GetFullPath(PROJECT_MANIFEST))
+                : new Dictionary<string, string>();
+
+            var missing = ReadDependencies(path)
+                .Where(dep => !installed.ContainsKey(dep.Key))
+                .ToList();
+
+            if (missing.Count == 0)
+            {
+                if (showLogs)
+                    Debug.Log("[Template] 依存パッケージはすべて導入済みです。");
+                return;
+            }
+
+            // Git URL の場合は URL 文字列そのまま、通常依存は package@version 形式で追加。
+            string[] identifiers = missing
+                .Select(dep => IsUrl(dep.Value) ? dep.Value : $"{dep.Key}@{dep.Value}")
+                .ToArray();
+
+            AddAndRemoveRequest request = Client.AddAndRemove(identifiers, null);
+            WatchRequest(string.Join(", ", missing.Select(dep => dep.Key)), request, showLogs);
         }
+
         /// <summary>
-        /// AddRequestの完了を監視し、成功/失敗をログに出力する処理。
+        /// Template パッケージの manifest.json の絶対パスを返す。
+        /// Git URL で入れた場合は Library/PackageCache 配下に置かれるため、PackageInfo から実体の場所を引く。
         /// </summary>
-        /// <param name="id">依存パッケージID（ログ表示用）。</param>
-        /// <param name="request">Client.Add の非同期リクエスト。</param>
-        private static void WatchRequest(string id, AddRequest request)
+        private static string FindTemplateManifestPath()
         {
-            //AddRequestクラス
-            //パッケージのインストール情報を知らせるクラス
+            var info = UnityEditor.PackageManager.PackageInfo.FindForAssetPath($"Packages/{PACKAGE_NAME}");
+            string root = info != null ? info.resolvedPath : Path.GetFullPath($"Packages/{PACKAGE_NAME}");
+            string path = Path.Combine(root, "manifest.json");
+            return File.Exists(path) ? path : null;
+        }
+
+        /// <summary>バージョン指定ではなく URL（Git / file）で指定された依存かどうか。</summary>
+        private static bool IsUrl(string value) =>
+            value.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+            value.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            value.StartsWith("git", StringComparison.OrdinalIgnoreCase) ||
+            value.StartsWith("ssh://", StringComparison.OrdinalIgnoreCase) ||
+            value.StartsWith("file:", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// AddAndRemoveRequestの完了を監視し、結果をログに出力する処理。
+        /// 失敗は showLogs に関わらず常にエラーとして出す。
+        /// </summary>
+        /// <param name="ids">依存パッケージID（ログ表示用）。</param>
+        /// <param name="request">Client.AddAndRemove の非同期リクエスト。</param>
+        /// <param name="showLogs">成功時のログを出すかどうか。</param>
+        private static void WatchRequest(string ids, AddAndRemoveRequest request, bool showLogs)
+        {
             void Handler()
             {
                 if (!request.IsCompleted)
@@ -94,14 +136,19 @@ namespace Template.Editor
                 EditorApplication.update -= Handler;
                 // インストール成功
                 if (request.Status == StatusCode.Success)
-                    Debug.Log($"[Template] Installed: {id}");
-
+                {
+                    if (showLogs)
+                        Debug.Log($"[Template] Installed: {ids}");
+                }
                 // インストール失敗
                 else if (request.Status == StatusCode.Failure)
-                    Debug.LogError($"[Template] Install Failed: {id}\n{request.Error?.message}");
+                {
+                    Debug.LogError($"[Template] Install Failed: {ids}\n{request.Error?.message}");
+                }
             }
             EditorApplication.update += Handler;
         }
+
         /// <summary>
         /// manifest.json文字列から dependencies　ブロックを抽出し、
         /// "package": "versionOrUrl" の辞書に変換する
@@ -114,23 +161,25 @@ namespace Template.Editor
             string json = File.ReadAllText(manifestPath);
 
             //manifest.jsonの中からdependencies(完全一致)を探す
-            int key = json.IndexOf("\"dependencies\"", System.StringComparison.Ordinal);
+            int key = json.IndexOf("\"dependencies\"", StringComparison.Ordinal);
             if (key < 0)
                 return result;
             int open = json.IndexOf('{', key);
+            if (open < 0)
+                return result;
             int close = FindMatchingBrace(json, open);
-
-            if (open < 0 || close < 0)
+            if (close < 0)
                 return result;
 
             // dependenciesを行単位で分ける
             string block = json.Substring(open + 1, close - open - 1);
-            foreach (string raw in block.Split(new[] { '\n', '\r' }, System.StringSplitOptions.RemoveEmptyEntries))
+            foreach (string raw in block.Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries))
             {
                 string line = raw.Trim().TrimEnd(',');
                 if (string.IsNullOrEmpty(line))
                     continue;
 
+                // URL に含まれる ":" で切らないよう、最初の ":" だけで分ける
                 int colon = line.IndexOf(':');
                 if (colon < 0)
                     continue;
@@ -144,6 +193,7 @@ namespace Template.Editor
             }
             return result;
         }
+
         /// <summary>
         /// 指定した開き波括弧に対応する閉じ波括弧のインデックスを返す。
         /// ネストされた JSON オブジェクトにも対応するため、深さカウンタで走査する。
